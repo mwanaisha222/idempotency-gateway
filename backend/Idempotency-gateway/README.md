@@ -1,155 +1,241 @@
-# Idempotency-Gateway (The "Pay-Once" Protocol)
+# Idempotency Gateway
 
-This challenge is designed to test your ability to bridge Computer Science fundamentals with Modern Backend Engineering.
+A Python backend service that prevents duplicate payment processing by enforcing an `Idempotency-Key` contract on `POST /process-payment`.
 
-## 1. Business Context
+## Architecture Diagram
 
-> **Client:** _FinSafe Transactions Ltd._ (A fast-growing Payment Processor).
+```mermaid
+flowchart TD
+    A[Client sends POST /process-payment<br/>with Idempotency-Key] --> B{Header present?}
+    B -- No --> C[Return 400 Bad Request]
+    B -- Yes --> D[Hash canonical request body]
+    D --> E[Look up key in SQLite]
+    E --> F{Existing active record?}
+    F -- No --> G[Insert PROCESSING record]
+    G --> H[Simulate payment processing]
+    H --> I[Persist COMPLETED response]
+    I --> J[Return 201 Created]
+    F -- Yes --> K{Same request hash?}
+    K -- No --> L[Return 409 Conflict]
+    K -- Yes --> M{Status COMPLETED?}
+    M -- Yes --> N[Return saved response<br/>with X-Cache-Hit: true]
+    M -- No --> O[Poll until first request completes]
+    O --> N
+```
 
-### The Problem
+## Tech Stack
 
-FinSafe's clients (e-commerce shops) occasionally experience network timeouts. When this happens, their servers automatically retry sending payment requests. Recently, this has led to a critical issue: **Double Charging**.
+- Python 3.11+
+- FastAPI
+- SQLite
+- Pytest
 
-If a customer clicks "Pay," the request is sent, but the network lags. The client retries the request. FinSafe processes _both_ requests, charging the customer twice. This is causing customer churn and regulatory headaches.
+## Setup Instructions
 
-### The Solution
+1. Create and activate a virtual environment:
 
-FinSafe needs you to build an **Idempotency Layer**. This is a middleware service (or API) that ensures no matter how many times a client sends the same request, the payment is processed **exactly once**.
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
 
----
+2. Install dependencies:
 
-## 2. Technical Objective
+```powershell
+pip install -r requirements.txt
+```
 
-Build a RESTful API that mimics a payment processing backend. It must check for a unique `Idempotency-Key` in the HTTP headers.
+3. Start the server:
 
-- **First Request:** Process the payment and save the response.
-- **Duplicate Request:** Detect the existing key and return the _saved_ response immediately, without processing the payment again.
+```powershell
+python run.py
+```
 
----
+4. Open the API docs:
 
-## 3. Getting Started
+```text
+http://127.0.0.1:8000/docs
+```
 
-1.  **Fork this Repository:** Do not clone it directly. Create a fork to your own GitHub account.
-2.  **Environment:** You may use **Node.js, Python, Java or Go, etc.**. You may use any database or in-memory store (Redis, SQLite, or a simple native Map/Dictionary variable).
-3.  **Submission:** Your final submission will be a link to your forked repository containing the source code and documentation.
+## API Documentation
 
----
+### `POST /process-payment`
 
-## 4. The Architecture Diagram
+Processes a payment exactly once per idempotency key within the configured replay window.
 
-**Task:** Before you write any code, you must design the logic flow.
-**Deliverable:** A **Sequence Diagram** or **Flowchart** included in your README.
+**Headers**
 
----
+- `Idempotency-Key: <unique-string>` (required)
 
-## 5. User Stories & Acceptance Criteria
+**Request body**
 
-### User Story 1: The First Transaction (Happy Path)
+```json
+{
+  "amount": 100,
+  "currency": "GHS"
+}
+```
 
-**As a** client system (e.g., an online store),
-**I want to** send a payment request with a unique ID,
-**So that** my transaction is processed successfully.
+**Success response: first request**
 
-**Acceptance Criteria:**
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+```
 
-- [ ] The API accepts a `POST` request to endpoint `/process-payment`.
-- [ ] The request header must contain `Idempotency-Key: <some-unique-string>`.
-- [ ] The request body accepts a JSON object (e.g., `{"amount": 100, "currency": "GHS"}`).
-- [ ] The server simulates processing (e.g., a 2-second delay) and returns a `200 OK` or `201 Created` response.
-- [ ] The response body should include a status message: `"Charged 100 GHS"`.
+```json
+{
+  "message": "Charged 100 GHS",
+  "idempotency_key": "pay-001"
+}
+```
 
-### User Story 2: The Duplicate Attempt (Idempotency Logic)
+**Success response: duplicate request**
 
-**As a** client system,
-**I want to** safely retry a request if I don't hear back,
-**So that** I don't accidentally double-charge the user.
+```http
+HTTP/1.1 201 Created
+X-Cache-Hit: true
+Content-Type: application/json
+```
 
-**Acceptance Criteria:**
+```json
+{
+  "message": "Charged 100 GHS",
+  "idempotency_key": "pay-001"
+}
+```
 
-- [ ] If the client sends a second `POST` request with the **same** `Idempotency-Key` and payload:
-  - [ ] The server must **NOT** run the processing logic again (no 2-second delay).
-  - [ ] The server must return the **exact same** response body and status code as the first successful request.
-  - [ ] The server returns a header `X-Cache-Hit: true` to indicate this was a replayed response.
+**Conflict response: same key, different body**
 
-### User Story 3: Different Request, Same Key (Fraud/Error Check)
+```http
+HTTP/1.1 409 Conflict
+Content-Type: application/json
+```
 
-**As a** security officer,
-**I want to** reject requests that reuse keys for different payments,
-**So that** we maintain data integrity.
+```json
+{
+  "detail": "Idempotency key already used for a different request body."
+}
+```
 
-**Acceptance Criteria:**
+**Validation response: missing header**
 
-- [ ] If a request arrives with an existing `Idempotency-Key` but a **different** request body (e.g., changing amount from 100 to 500):
-  - [ ] The server must return a `422 Unprocessable Entity` or `409 Conflict` error.
-  - [ ] The error message should state: `"Idempotency key already used for a different request body."`
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+```
 
----
+```json
+{
+  "detail": "Idempotency-Key header is required."
+}
+```
 
-## 6. Bonus User Story (The "In-Flight" Check)
+### `GET /health`
 
-**As a** system architect,
-**I want to** handle cases where two identical requests arrive at the exact same time,
-**So that** we don't succumb to race conditions.
+Simple health check endpoint.
 
-**Scenario:** Request A arrives. While Request A is still "processing" (during the 2-second delay), Request B (same key) arrives.
+```json
+{
+  "status": "ok"
+}
+```
 
-**Acceptance Criteria:**
+## Example Requests
 
-- [ ] Request B should not start a new process.
-- [ ] Request B should not return `409 Conflict`.
-- [ ] Request B should wait (block) until Request A finishes, and then return the result of Request A.
+First request:
 
----
+```powershell
+curl -X POST "http://127.0.0.1:8000/process-payment" `
+  -H "Content-Type: application/json" `
+  -H "Idempotency-Key: pay-001" `
+  -d "{\"amount\":100,\"currency\":\"GHS\"}"
+```
 
-## 7. The "Developer's Choice" Challenge
+Retry with the same key and body:
 
-We believe great engineers are also product thinkers.
+```powershell
+curl -X POST "http://127.0.0.1:8000/process-payment" `
+  -H "Content-Type: application/json" `
+  -H "Idempotency-Key: pay-001" `
+  -d "{\"amount\":100,\"currency\":\"GHS\"}"
+```
 
-**Task:** Identify **one** additional feature or safety mechanism that would make this system better for a real-world Fintech company.
+Reuse the key with a different body:
 
-1.  **Implement it.**
-2.  **Document it:** Explain _why_ you added it in your README.
+```powershell
+curl -X POST "http://127.0.0.1:8000/process-payment" `
+  -H "Content-Type: application/json" `
+  -H "Idempotency-Key: pay-001" `
+  -d "{\"amount\":500,\"currency\":\"GHS\"}"
+```
 
----
+## Design Decisions
 
-## 8. Documentation Requirements
+### 1. SQLite for persistence
 
-Your final `README.md` must replace these instructions. It must cover:
+I used SQLite instead of an in-memory dictionary so the service keeps idempotency records in a durable store and models how a real backend would coordinate requests around a shared data source.
 
-1.  **Architecture Diagram**
-2.  **Setup Instructions**
-3.  **API Documentation**
-4.  **Design Decisions**
-5.  **The Developer's Choice:** Description of the extra feature you added.
+### 2. Canonical request hashing
 
----
+The request body is serialized into canonical JSON and hashed with SHA-256. This makes payload comparisons stable even if JSON key ordering changes on the client side.
 
-Submit your repo link via the [online](https://forms.cloud.microsoft/e/bLyGT3byxx) form.
+### 3. In-flight duplicate handling
 
----
+The first request inserts a `PROCESSING` record immediately. If another request with the same key arrives before completion, it sees that the original request is still active and waits for the final stored response instead of running the payment logic again.
 
-## 🛑 Pre-Submission Checklist
+### 4. Stored response replay
 
-**WARNING:** Before you submit your solution, you **MUST** pass every item on this list.
-If you miss any of these critical steps, your submission will be **automatically rejected** and you will **NOT** be invited to an interview.
+Successful responses are persisted with their original status code and returned verbatim on duplicates, along with `X-Cache-Hit: true`.
 
-### 1. 📂 Repository & Code
+## The Developer's Choice
 
-- [ ] **Public Access:** Is your GitHub repository set to **Public**? (We cannot review private repos).
-- [ ] **Clean Code:** Did you remove unnecessary files (like `node_modules`, `.env` with real keys, or `.DS_Store`)?
-- [ ] **Run Check:** if we clone your repo and run `npm start` (or equivalent), does the server start immediately without crashing?
+### Configurable idempotency TTL
 
-### 2. 📄 Documentation (Crucial)
+I added an expiration window for idempotency records through `IDEMPOTENCY_TTL_SECONDS` (default: 24 hours).
 
-- [ ] **Architecture Diagram:** Did you include a visual Diagram (Flowchart or Sequence Diagram) in the README?
-- [ ] **README Swap:** Did you **DELETE** the original instructions (the problem brief) from this file and replace it with your own documentation?
-- [ ] **API Docs:** Is there a clear list of Endpoints and Example Requests in the README?
+Why this helps in a real fintech system:
 
-### 3. 🧹 Git Hygiene
+- It prevents the idempotency table from growing forever.
+- It defines a clear retry window for clients.
+- It keeps replay protection practical without making key storage unbounded.
 
-- [ ] **Commit History:** Does your repo have multiple commits with meaningful messages? (A single "Initial Commit" is a red flag).
+Once a record expires, the key can be reused as a brand-new request.
 
----
+## Configuration
 
-**Ready?**
-If you checked all the boxes above, submit your repository link in the application form. Good luck! 🚀
+Environment variables:
+
+- `DATABASE_PATH` - SQLite database path. Default: `idempotency_gateway.db`
+- `PROCESSING_DELAY_SECONDS` - simulated payment delay. Default: `2`
+- `IDEMPOTENCY_TTL_SECONDS` - replay protection window. Default: `86400`
+- `IN_FLIGHT_POLL_INTERVAL_SECONDS` - polling interval for waiting duplicate requests. Default: `0.05`
+
+## Running Tests
+
+```powershell
+pytest
+```
+
+The test suite covers:
+
+- first successful payment processing
+- response replay for duplicate requests
+- key reuse with a different body
+- concurrent in-flight duplicate handling
+- idempotency key expiry
+- missing header validation
+
+## Project Structure
+
+```text
+app/
+  config.py
+  database.py
+  main.py
+  models.py
+  service.py
+tests/
+  test_payments.py
+requirements.txt
+```
